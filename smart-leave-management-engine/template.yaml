@@ -1,0 +1,415 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Smart Leave and Absence Management Engine (DynamoDB, Lambda, Step Functions, SNS, SES, EventBridge, API Gateway, Cognito, S3)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+  SenderEmail:
+    Type: String
+    Description: SES-verified sender email address
+    Default: hr-noreply@example.com
+  HRAdminEmail:
+    Type: String
+    Description: HR Admin email address for multi-level approvals (>5 days) and 48h escalations
+    Default: hr-admin@example.com
+  TokenSigningSecret:
+    Type: String
+    NoEcho: true
+    Description: HMAC-SHA256 secret used to sign approval links (store in Secrets Manager in production)
+    Default: change-me-in-production-32-chars-min
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        LEAVE_REQUESTS_TABLE: !Ref LeaveRequestsTable
+        LEAVE_BALANCES_TABLE: !Ref LeaveBalancesTable
+        LEAVE_CONFIG_TABLE: !Ref LeaveTypesConfigTable
+        SENDER_EMAIL: !Ref SenderEmail
+        HR_ADMIN_EMAIL: !Ref HRAdminEmail
+        TOKEN_SIGNING_SECRET: !Ref TokenSigningSecret
+
+Resources:
+  # -------------------------
+  # DynamoDB Tables
+  # -------------------------
+  LeaveRequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub leave_requests_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: employee_id
+          AttributeType: S
+        - AttributeName: request_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+        - AttributeName: year_month
+          AttributeType: S
+        - AttributeName: start_date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: employee_id
+          KeyType: HASH
+        - AttributeName: request_id
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: StatusCreatedIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: CalendarMonthIndex
+          KeySchema:
+            - AttributeName: year_month
+              KeyType: HASH
+            - AttributeName: start_date
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  LeaveBalancesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub leave_balances_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: employee_id
+          AttributeType: S
+        - AttributeName: leave_type_year
+          AttributeType: S
+      KeySchema:
+        - AttributeName: employee_id
+          KeyType: HASH
+        - AttributeName: leave_type_year
+          KeyType: RANGE
+
+  LeaveTypesConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub leave_types_config_${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: leave_type
+          AttributeType: S
+      KeySchema:
+        - AttributeName: leave_type
+          KeyType: HASH
+
+  # -------------------------
+  # Cognito User Pool & Groups
+  # -------------------------
+  LeaveUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub smart-leave-users-${Environment}
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Schema:
+        - Name: name
+          Required: true
+          Mutable: true
+        - Name: employee_id
+          AttributeDataType: String
+          Mutable: true
+
+  LeaveUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub smart-leave-web-${Environment}
+      UserPoolId: !Ref LeaveUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  EmployeesGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Employees
+      UserPoolId: !Ref LeaveUserPool
+
+  ManagersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Managers
+      UserPoolId: !Ref LeaveUserPool
+
+  HRAdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: HRAdmins
+      UserPoolId: !Ref LeaveUserPool
+
+  # -------------------------
+  # SNS Topics
+  # -------------------------
+  ManagerApprovalTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub leave-manager-approvals-${Environment}
+
+  HRApprovalTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub leave-hr-approvals-${Environment}
+
+  # -------------------------
+  # API Gateway (HTTP API)
+  # -------------------------
+  LeaveHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowHeaders: ["Authorization", "Content-Type"]
+        AllowMethods: ["GET", "POST", "PUT", "OPTIONS"]
+      Auth:
+        Authorizers:
+          CognitoAuth:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${LeaveUserPool}
+              audience:
+                - !Ref LeaveUserPoolClient
+
+  # -------------------------
+  # Lambda Functions
+  # -------------------------
+  SubmitLeaveFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/lambdas/
+      Handler: submit_leave.handler.lambda_handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref LeaveApprovalStateMachine
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LeaveRequestsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref LeaveBalancesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref LeaveTypesConfigTable
+        - StepFunctionsExecutionPolicy:
+            StateMachineName: !GetAtt LeaveApprovalStateMachine.Name
+        - Statement:
+            - Effect: Allow
+              Action: ["ses:SendEmail", "ses:SendRawEmail"]
+              Resource: "*"
+      Events:
+        SubmitLeaveApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LeaveHttpApi
+            Path: /leaves
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuth
+
+  NotifyApproverFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/lambdas/
+      Handler: notify_approver.handler.lambda_handler
+      Environment:
+        Variables:
+          MANAGER_SNS_TOPIC_ARN: !Ref ManagerApprovalTopic
+          HR_SNS_TOPIC_ARN: !Ref HRApprovalTopic
+          APPROVAL_API_BASE_URL: !Sub https://${LeaveHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LeaveRequestsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ManagerApprovalTopic.TopicName
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt HRApprovalTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action: ["ses:SendEmail", "ses:SendRawEmail"]
+              Resource: "*"
+
+  HandleApprovalActionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/lambdas/
+      Handler: handle_approval_action.handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LeaveRequestsTable
+        - Statement:
+            - Effect: Allow
+              Action: ["states:SendTaskSuccess", "states:SendTaskFailure"]
+              Resource: "*"
+      Events:
+        SignedTokenLinkGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LeaveHttpApi
+            Path: /approvals/action
+            Method: GET
+        DashboardApprovePost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LeaveHttpApi
+            Path: /approvals/action
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuth
+
+  FinalizeLeaveFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/lambdas/
+      Handler: finalize_leave.handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LeaveRequestsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LeaveBalancesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref LeaveTypesConfigTable
+
+  SendNotificationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/lambdas/
+      Handler: send_notification.handler.lambda_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: ["ses:SendEmail", "ses:SendRawEmail"]
+              Resource: "*"
+
+  GetLeavesAndBalancesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/lambdas/
+      Handler: get_leaves_and_balances.handler.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref LeaveRequestsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref LeaveBalancesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref LeaveTypesConfigTable
+      Events:
+        GetEmployeeDashboard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LeaveHttpApi
+            Path: /employees/{employee_id}/summary
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuth
+        GetTeamCalendar:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LeaveHttpApi
+            Path: /calendar
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuth
+        GetPendingApprovals:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LeaveHttpApi
+            Path: /approvals/pending
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuth
+        ExportLeaveReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref LeaveHttpApi
+            Path: /reports/csv
+            Method: GET
+            Auth:
+              Authorizer: CognitoAuth
+
+  WeeklyCarryForwardSummaryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/lambdas/
+      Handler: weekly_carryforward_summary.handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LeaveBalancesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref LeaveTypesConfigTable
+        - Statement:
+            - Effect: Allow
+              Action: ["ses:SendEmail", "ses:SendRawEmail"]
+              Resource: "*"
+      Events:
+        WeeklySchedule:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 8 ? * MON *)
+            Description: Weekly Monday 08:00 UTC carry-forward credit check and SES balance summary
+            Enabled: true
+
+  # -------------------------
+  # Step Functions State Machine
+  # -------------------------
+  LeaveApprovalStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub SmartLeaveApprovalWorkflow-${Environment}
+      DefinitionUri: statemachine/leave_approval_workflow.asl.json
+      DefinitionSubstitutions:
+        SendNotificationFunctionArn: !GetAtt SendNotificationFunction.Arn
+        NotifyApproverFunctionArn: !GetAtt NotifyApproverFunction.Arn
+        FinalizeLeaveFunctionArn: !GetAtt FinalizeLeaveFunction.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref SendNotificationFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref NotifyApproverFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref FinalizeLeaveFunction
+
+  # -------------------------
+  # S3 Static Website Bucket
+  # -------------------------
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub smart-leave-portal-${AWS::AccountId}-${Environment}
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+Outputs:
+  ApiEndpoint:
+    Description: HTTP API Gateway Base URL
+    Value: !Sub https://${LeaveHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref LeaveUserPool
+  CognitoClientId:
+    Description: Cognito App Client ID
+    Value: !Ref LeaveUserPoolClient
+  FrontendWebsiteUrl:
+    Description: S3 Static Website URL
+    Value: !GetAtt FrontendBucket.WebsiteURL
+  StateMachineArn:
+    Description: Step Functions State Machine ARN
+    Value: !Ref LeaveApprovalStateMachine
